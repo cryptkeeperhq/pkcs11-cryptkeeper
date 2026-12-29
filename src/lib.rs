@@ -644,6 +644,10 @@ pub extern "C" fn C_FindObjectsInit(
             }
             if let Ok(h) = sess.resolve_kmip_object(uid) {
                 if let Some(obj) = sess.objects.get(&h) {
+                    // Only expose Active (KMIP State=2) keys in PKCS#11 discovery.
+                    if obj.kmip_state != 2 {
+                        continue;
+                    }
                     if filter_class.map_or(false, |c| c != obj.obj_class) {
                         continue;
                     }
@@ -757,15 +761,27 @@ pub extern "C" fn C_GetAttributeValue(
                 CKA_TOKEN => write_attr(a, &[CK_TRUE]),
                 CKA_PRIVATE => write_attr(a, &[if obj.obj_class == CKO_PUBLIC_KEY { CK_FALSE } else { CK_TRUE }]),
                 CKA_SENSITIVE => write_attr(a, &[CK_TRUE]),
+                CKA_ALWAYS_SENSITIVE => write_attr(a, &[CK_TRUE]),
                 CKA_EXTRACTABLE => write_attr(a, &[CK_FALSE]),
+                CKA_NEVER_EXTRACTABLE => write_attr(a, &[CK_TRUE]),
+                CKA_LOCAL => write_attr(a, &[CK_TRUE]),
+                CKA_MODIFIABLE => write_attr(a, &[CK_FALSE]),
+                CKA_COPYABLE => write_attr(a, &[CK_FALSE]),
+                CKA_DESTROYABLE => write_attr(a, &[CK_FALSE]),
+                CKA_ALWAYS_AUTHENTICATE => write_attr(a, &[CK_FALSE]),
                 CKA_LABEL => write_attr(a, obj.label.as_bytes()),
                 CKA_ID => write_attr(a, obj.kmip_uid.as_bytes()),
                 CKA_KEY_TYPE => write_attr(a, &obj.key_type.to_ne_bytes()),
                 // Usage attributes derived strictly from KMIP Cryptographic Usage Mask
                 CKA_SIGN => write_attr(a, &[if obj.usage_mask & 0x01 != 0 { CK_TRUE } else { CK_FALSE }]),
+                CKA_SIGN_RECOVER => write_attr(a, &[CK_FALSE]),
                 CKA_VERIFY => write_attr(a, &[if obj.usage_mask & 0x02 != 0 { CK_TRUE } else { CK_FALSE }]),
+                CKA_VERIFY_RECOVER => write_attr(a, &[CK_FALSE]),
                 CKA_ENCRYPT => write_attr(a, &[if obj.usage_mask & 0x04 != 0 { CK_TRUE } else { CK_FALSE }]),
                 CKA_DECRYPT => write_attr(a, &[if obj.usage_mask & 0x08 != 0 { CK_TRUE } else { CK_FALSE }]),
+                CKA_WRAP => write_attr(a, &[CK_FALSE]),
+                CKA_UNWRAP => write_attr(a, &[CK_FALSE]),
+                CKA_DERIVE => write_attr(a, &[CK_FALSE]),
                 CKA_MODULUS_BITS => write_attr(a, &(obj.key_bits as CK_ULONG).to_ne_bytes()),
                 CKA_VALUE_LEN => write_attr(a, &((obj.key_bits / 8) as CK_ULONG).to_ne_bytes()),
                 _ => {

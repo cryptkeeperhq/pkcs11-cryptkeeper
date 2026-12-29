@@ -16,6 +16,7 @@ pub struct KeyObject {
     pub key_type: CK_KEY_TYPE,
     pub key_bits: u32,
     pub usage_mask: u32,
+    pub kmip_state: u32,
     pub is_pqc: bool,
 }
 
@@ -121,6 +122,7 @@ impl Session {
         let mut alg_enum = ttlv::ALG_AES;
         let mut key_bits = 256u32;
         let mut usage_mask = 0x0Cu32; // Encrypt | Decrypt default
+        let mut kmip_state = 2u32; // Active default
         let mut is_pqc = false;
 
         for attr in resp.find_all(ttlv::TAG_ATTRIBUTE) {
@@ -154,6 +156,11 @@ impl Session {
                 "Cryptographic Usage Mask" => {
                     if let Some(i) = val.as_int() {
                         usage_mask = i as u32;
+                    }
+                }
+                "State" => {
+                    if let Some(e) = val.as_enum() {
+                        kmip_state = e;
                     }
                 }
                 "x-PostQuantum" => {
@@ -191,6 +198,7 @@ impl Session {
             key_type,
             key_bits,
             usage_mask,
+            kmip_state,
             is_pqc,
         };
         self.uid_to_handle.insert(uid.to_string(), h);

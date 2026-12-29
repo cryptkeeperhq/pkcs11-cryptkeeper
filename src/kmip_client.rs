@@ -74,20 +74,41 @@ impl KmipSessionConn {
         Self { cfg, stream: None }
     }
 
+    fn log_error(&self, msg: &str) {
+        let level = self.cfg.log_level.to_ascii_lowercase();
+        let debug_env = std::env::var("CK_PKCS11_DEBUG").ok().as_deref() == Some("1");
+        if level == "off" && !debug_env {
+            return;
+        }
+        let line = format!("[ckpkcs11] error: {msg}\n");
+        if let Some(ref path) = self.cfg.log_file {
+            if !path.is_empty() {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = f.write_all(line.as_bytes());
+                    return;
+                }
+            }
+        }
+        eprint!("{line}");
+    }
+
     fn build_tls_config(&self) -> Result<Arc<ClientConfig>, KmipError> {
         let cert_file = File::open(&self.cfg.client_cert)
-            .map_err(|e| KmipError::Transport(format!("open client_cert: {e}")))?;
+            .map_err(|e| KmipError::Transport(format!("open client_cert {}: {e}", self.cfg.client_cert)))?;
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
             .collect::<Result<_, _>>()
             .map_err(|e| KmipError::Transport(format!("parse client_cert: {e}")))?;
 
         let key_file = File::open(&self.cfg.client_key)
-            .map_err(|e| KmipError::Transport(format!("open client_key: {e}")))?;
+            .map_err(|e| KmipError::Transport(format!("open client_key {}: {e}", self.cfg.client_key)))?;
         let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
             .map_err(|e| KmipError::Transport(format!("parse client_key: {e}")))?
             .ok_or_else(|| KmipError::Transport("no private key found in client_key".to_string()))?;
 
-        let builder = ClientConfig::builder();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| KmipError::Transport(format!("tls protocol versions: {e}")))?;
         let tls_cfg = if self.cfg.insecure_skip_verify {
             builder
                 .dangerous()
@@ -98,7 +119,7 @@ impl KmipSessionConn {
             let mut roots = RootCertStore::empty();
             if !self.cfg.ca_bundle.is_empty() {
                 let ca_file = File::open(&self.cfg.ca_bundle)
-                    .map_err(|e| KmipError::Transport(format!("open ca_bundle: {e}")))?;
+                    .map_err(|e| KmipError::Transport(format!("open ca_bundle {}: {e}", self.cfg.ca_bundle)))?;
                 for cert in rustls_pemfile::certs(&mut BufReader::new(ca_file)) {
                     let c = cert.map_err(|e| KmipError::Transport(format!("parse ca_bundle: {e}")))?;
                     roots.add(c).map_err(|e| KmipError::Transport(format!("add root ca: {e}")))?;
@@ -165,7 +186,10 @@ impl KmipSessionConn {
 
         for attempt in 0..2 {
             if self.stream.is_none() {
-                self.connect()?;
+                if let Err(e) = self.connect() {
+                    self.log_error(&format!("{e:?}"));
+                    return Err(e);
+                }
             }
             let stream = self.stream.as_mut().unwrap();
             let io_res: io::Result<Item> = (|| {
@@ -187,6 +211,7 @@ impl KmipSessionConn {
                             .and_then(|i| i.as_str())
                             .unwrap_or("KMIP operation failed")
                             .to_string();
+                        self.log_error(&format!("KMIP op=0x{op:02x} status={status} reason=0x{reason:02x}: {msg}"));
                         return match reason {
                             ttlv::REASON_ITEM_NOT_FOUND => Err(KmipError::NotFound(msg)),
                             ttlv::REASON_PERMISSION_DENIED => Err(KmipError::PermissionDenied(msg)),
@@ -201,7 +226,9 @@ impl KmipSessionConn {
                 Err(e) => {
                     self.stream = None; // Drop dead connection
                     if attempt == 1 {
-                        return Err(KmipError::Transport(format!("KMIP transport error: {e}")));
+                        let msg = format!("KMIP transport error: {e}");
+                        self.log_error(&msg);
+                        return Err(KmipError::Transport(msg));
                     }
                 }
             }
