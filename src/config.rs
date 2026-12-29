@@ -11,8 +11,6 @@ pub struct ModuleConfig {
     pub ca_bundle: String,
     pub client_cert: String,
     pub client_key: String,
-    #[serde(default)]
-    pub key_passphrase_env: Option<String>,
     #[serde(default = "default_timeout")]
     pub connect_timeout_seconds: u64,
     #[serde(default)]

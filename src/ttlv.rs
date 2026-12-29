@@ -18,17 +18,27 @@ pub const TAG_ATTRIBUTE_NAME: u32 = 0x42000A;
 pub const TAG_ATTRIBUTE_VALUE: u32 = 0x42000B;
 pub const TAG_BATCH_COUNT: u32 = 0x42000D;
 pub const TAG_BATCH_ITEM: u32 = 0x42000F;
+pub const TAG_BLOCK_CIPHER_MODE: u32 = 0x420011;
 pub const TAG_CRYPTOGRAPHIC_ALGORITHM: u32 = 0x420028;
 pub const TAG_CRYPTOGRAPHIC_LENGTH: u32 = 0x42002A;
+pub const TAG_CRYPTOGRAPHIC_PARAMETERS: u32 = 0x42002B;
 pub const TAG_CRYPTOGRAPHIC_USAGE_MASK: u32 = 0x42002C;
+pub const TAG_HASHING_ALGORITHM: u32 = 0x420038;
+pub const TAG_IV_COUNTER_NONCE: u32 = 0x42003D;
+pub const TAG_KEY_BLOCK: u32 = 0x420040;
+pub const TAG_KEY_FORMAT_TYPE: u32 = 0x420042;
+pub const TAG_KEY_MATERIAL: u32 = 0x420043;
+pub const TAG_KEY_VALUE: u32 = 0x420045;
 pub const TAG_NAME: u32 = 0x420053;
 pub const TAG_NAME_TYPE: u32 = 0x420054;
 pub const TAG_NAME_VALUE: u32 = 0x420055;
 pub const TAG_OBJECT_TYPE: u32 = 0x420057;
 pub const TAG_OPERATION: u32 = 0x42005C;
+pub const TAG_PADDING_METHOD: u32 = 0x42005F;
 pub const TAG_PROTOCOL_VERSION: u32 = 0x420069;
 pub const TAG_PROTOCOL_VERSION_MAJOR: u32 = 0x42006A;
 pub const TAG_PROTOCOL_VERSION_MINOR: u32 = 0x42006B;
+pub const TAG_PUBLIC_KEY: u32 = 0x42006D;
 pub const TAG_REQUEST_HEADER: u32 = 0x420077;
 pub const TAG_REQUEST_MESSAGE: u32 = 0x420078;
 pub const TAG_REQUEST_PAYLOAD: u32 = 0x420079;
@@ -40,15 +50,37 @@ pub const TAG_UNIQUE_IDENTIFIER: u32 = 0x420094;
 pub const TAG_VALIDITY_INDICATOR: u32 = 0x42009B;
 pub const TAG_DATA: u32 = 0x4200C2;
 pub const TAG_SIGNATURE_DATA: u32 = 0x4200C3;
+pub const TAG_DIGESTED_DATA: u32 = 0x4200C5;
+pub const TAG_SALT_LENGTH: u32 = 0x42012D;
+pub const TAG_AUTH_ENC_ADDITIONAL_DATA: u32 = 0x420131;
+pub const TAG_AUTH_ENC_TAG: u32 = 0x420132;
+pub const TAG_TAG_LENGTH: u32 = 0x420133;
 
 // KMIP Operations
 pub const OP_LOCATE: u32 = 0x0000_0008;
+pub const OP_GET: u32 = 0x0000_000A;
 pub const OP_GET_ATTRIBUTES: u32 = 0x0000_000B;
 pub const OP_QUERY: u32 = 0x0000_0018;
 pub const OP_ENCRYPT: u32 = 0x0000_001F;
 pub const OP_DECRYPT: u32 = 0x0000_0020;
 pub const OP_SIGN: u32 = 0x0000_0021;
 pub const OP_SIGNATURE_VERIFY: u32 = 0x0000_0022;
+
+// KMIP Key Format Types, Block Cipher Modes, Padding Methods & Hashing Algorithms
+pub const KEY_FORMAT_X509: u32 = 0x0000_0002;
+
+pub const MODE_CBC: u32 = 0x0000_0001;
+pub const MODE_GCM: u32 = 0x0000_000E;
+
+pub const PADDING_NONE: u32 = 0x0000_0001;
+pub const PADDING_OAEP: u32 = 0x0000_0002;
+pub const PADDING_PKCS5: u32 = 0x0000_0003;
+pub const PADDING_PSS: u32 = 0x0000_0008;
+pub const PADDING_PKCS1V15: u32 = 0x0000_000A;
+
+pub const HASH_SHA256: u32 = 0x0000_0004;
+pub const HASH_SHA384: u32 = 0x0000_0005;
+pub const HASH_SHA512: u32 = 0x0000_0006;
 
 // KMIP Result Status & Reasons
 pub const STATUS_SUCCESS: u32 = 0x0000_0000;

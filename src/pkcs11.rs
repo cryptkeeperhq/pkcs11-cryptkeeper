@@ -50,10 +50,12 @@ pub const CKR_ATTRIBUTE_TYPE_INVALID: CK_RV = 0x0000_0012;
 pub const CKR_DATA_INVALID: CK_RV = 0x0000_0020;
 pub const CKR_DATA_LEN_RANGE: CK_RV = 0x0000_0021;
 pub const CKR_DEVICE_ERROR: CK_RV = 0x0000_0030;
+pub const CKR_ENCRYPTED_DATA_INVALID: CK_RV = 0x0000_0040;
 pub const CKR_FUNCTION_NOT_SUPPORTED: CK_RV = 0x0000_0054;
 pub const CKR_KEY_HANDLE_INVALID: CK_RV = 0x0000_0060;
 pub const CKR_KEY_TYPE_INCONSISTENT: CK_RV = 0x0000_0063;
 pub const CKR_MECHANISM_INVALID: CK_RV = 0x0000_0070;
+pub const CKR_MECHANISM_PARAM_INVALID: CK_RV = 0x0000_0071;
 pub const CKR_OBJECT_HANDLE_INVALID: CK_RV = 0x0000_0082;
 pub const CKR_OPERATION_ACTIVE: CK_RV = 0x0000_0090;
 pub const CKR_OPERATION_NOT_INITIALIZED: CK_RV = 0x0000_0091;
@@ -160,8 +162,6 @@ pub const CKM_AES_GCM: CK_MECHANISM_TYPE = 0x0000_1087;
 
 // Vendor-defined Post-Quantum Mechanisms (swappable for PKCS#11 v3.2 standard constants)
 pub const CKM_VENDOR_DEFINED: CK_MECHANISM_TYPE = 0x8000_0000;
-pub const CKM_CK_ML_KEM_ENCAPSULATE: CK_MECHANISM_TYPE = CKM_VENDOR_DEFINED + 0x101;
-pub const CKM_CK_ML_KEM_DECAPSULATE: CK_MECHANISM_TYPE = CKM_VENDOR_DEFINED + 0x102;
 pub const CKM_CK_ML_DSA: CK_MECHANISM_TYPE = CKM_VENDOR_DEFINED + 0x104;
 
 pub const SUPPORTED_MECHANISMS: &[CK_MECHANISM_TYPE] = &[
@@ -185,9 +185,36 @@ pub const SUPPORTED_MECHANISMS: &[CK_MECHANISM_TYPE] = &[
     CKM_SHA384,
     CKM_SHA512,
     CKM_CK_ML_DSA,
-    CKM_CK_ML_KEM_ENCAPSULATE,
-    CKM_CK_ML_KEM_DECAPSULATE,
 ];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CK_GCM_PARAMS {
+    pub pIv: CK_BYTE_PTR,
+    pub ulIvLen: CK_ULONG,
+    pub ulIvBits: CK_ULONG,
+    pub pAAD: CK_BYTE_PTR,
+    pub ulAADLen: CK_ULONG,
+    pub ulTagBits: CK_ULONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CK_RSA_PKCS_PSS_PARAMS {
+    pub hashAlg: CK_MECHANISM_TYPE,
+    pub mgf: CK_ULONG,
+    pub sLen: CK_ULONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CK_RSA_PKCS_OAEP_PARAMS {
+    pub hashAlg: CK_MECHANISM_TYPE,
+    pub mgf: CK_ULONG,
+    pub source: CK_ULONG,
+    pub pSourceData: CK_VOID_PTR,
+    pub ulSourceDataLen: CK_ULONG,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]

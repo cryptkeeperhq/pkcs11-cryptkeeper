@@ -49,10 +49,8 @@ Issue the client certificate from CryptKeeper's **PKI & Sub-CAs** console using 
 | `CKM_AES_GCM`, `CKM_AES_CBC_PAD` | Standard | KMIP `Encrypt` / `Decrypt` | AES-256 |
 | `CKM_SHA256` / `384` / `512` | Standard | Local (`sha2`) | Never round-tripped |
 | `CKM_CK_ML_DSA` | `0x80000104` (Vendor) | KMIP PQC Extension | NIST FIPS 204 ML-DSA-65/87 |
-| `CKM_CK_ML_KEM_ENCAPSULATE` | `0x80000101` (Vendor) | KMIP PQC Extension | NIST FIPS 203 ML-KEM-768/1024 |
-| `CKM_CK_ML_KEM_DECAPSULATE` | `0x80000102` (Vendor) | KMIP PQC Extension | NIST FIPS 203 ML-KEM-768/1024 |
 
-> Vendor-defined PQC mechanisms use `CKM_VENDOR_DEFINED (0x80000000)` offsets and are isolated in `src/pkcs11.rs` for drop-in migration to finalized PKCS#11 v3.2 standard constants.
+> Vendor-defined PQC mechanisms use `CKM_VENDOR_DEFINED (0x80000000)` offsets and are isolated in `src/pkcs11.rs` for drop-in migration to finalized PKCS#11 v3.2 standard constants. ML-KEM encapsulate/decapsulate will be advertised once dedicated KMIP KEM operations are exposed.
 
 ---
 

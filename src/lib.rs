@@ -3,23 +3,44 @@
 mod config;
 mod kmip_client;
 pub mod pkcs11;
+pub mod pubkey;
 mod state;
 pub mod ttlv;
 
 use crate::config::ModuleConfig;
 use crate::pkcs11::*;
+use crate::pubkey::{ecdsa_der_to_raw, ecdsa_raw_to_der};
 use crate::state::{
-    map_kmip_err, DigestOp, EncryptDecryptOp, FindOp, GlobalState, Session, SignVerifyOp,
-    MAX_MULTIPART_BYTES,
+    map_kmip_err, DigestOp, EncryptDecryptOp, FindOp, GlobalState, KeyObject, Session,
+    SignVerifyOp, MAX_MULTIPART_BYTES,
 };
 use crate::ttlv::Item;
 use once_cell::sync::Lazy;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 static STATE: Lazy<Mutex<GlobalState>> = Lazy::new(|| Mutex::new(GlobalState::new()));
+
+fn lock_global() -> MutexGuard<'static, GlobalState> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_session(sess: &Arc<Mutex<Session>>) -> MutexGuard<'_, Session> {
+    sess.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires the global lock only long enough to validate initialization/fork state and
+/// clone the per-session Arc, then drops the global lock BEFORE any session lock or KMIP I/O.
+fn get_session(hSession: CK_SESSION_HANDLE) -> Result<Arc<Mutex<Session>>, CK_RV> {
+    let st = lock_global();
+    st.check_ready()?;
+    st.sessions
+        .get(&hSession)
+        .cloned()
+        .ok_or(CKR_SESSION_HANDLE_INVALID)
+}
 
 fn ffi_guard<F: FnOnce() -> CK_RV>(f: F) -> CK_RV {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -169,13 +190,20 @@ pub extern "C" fn C_GetFunctionList(ppFunctionList: CK_FUNCTION_LIST_PTR_PTR) ->
 #[no_mangle]
 pub extern "C" fn C_Initialize(_pInitArgs: CK_VOID_PTR) -> CK_RV {
     ffi_guard(|| {
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_global();
         let pid = std::process::id();
         if st.initialized && st.init_pid == pid {
             return CKR_CRYPTOKI_ALREADY_INITIALIZED;
         }
         // Allow re-init cleanly in a forked child process
         let cfg = ModuleConfig::load().ok();
+        if let Some(ref c) = cfg {
+            if c.insecure_skip_verify {
+                eprintln!(
+                    "[ckpkcs11] WARNING: insecure_skip_verify=true — TLS server certificate verification is DISABLED; do NOT use in production!"
+                );
+            }
+        }
         let cn = cfg
             .as_ref()
             .map(|c| c.client_cert_cn())
@@ -195,7 +223,7 @@ pub extern "C" fn C_Finalize(pReserved: CK_VOID_PTR) -> CK_RV {
         if !pReserved.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_global();
         if !st.initialized {
             return CKR_CRYPTOKI_NOT_INITIALIZED;
         }
@@ -212,7 +240,7 @@ pub extern "C" fn C_GetInfo(pInfo: *mut CK_INFO) -> CK_RV {
         if pInfo.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let st = STATE.lock().unwrap();
+        let st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -222,7 +250,7 @@ pub extern "C" fn C_GetInfo(pInfo: *mut CK_INFO) -> CK_RV {
                 manufacturerID: pad_ascii("CryptKeeper"),
                 flags: 0,
                 libraryDescription: pad_ascii("CryptKeeper KMIP PKCS#11 Module"),
-                libraryVersion: CK_VERSION { major: 0, minor: 1 },
+                libraryVersion: CK_VERSION { major: 0, minor: 2 },
             };
         }
         CKR_OK
@@ -239,7 +267,7 @@ pub extern "C" fn C_GetSlotList(
         if pulCount.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let st = STATE.lock().unwrap();
+        let st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -268,7 +296,7 @@ pub extern "C" fn C_GetSlotInfo(slotID: CK_SLOT_ID, pInfo: *mut CK_SLOT_INFO) ->
         if slotID != 0 {
             return CKR_SLOT_ID_INVALID;
         }
-        let st = STATE.lock().unwrap();
+        let st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -294,7 +322,7 @@ pub extern "C" fn C_GetTokenInfo(slotID: CK_SLOT_ID, pInfo: *mut CK_TOKEN_INFO) 
         if slotID != 0 {
             return CKR_SLOT_ID_INVALID;
         }
-        let st = STATE.lock().unwrap();
+        let st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -340,7 +368,7 @@ pub extern "C" fn C_GetMechanismList(
         if slotID != 0 {
             return CKR_SLOT_ID_INVALID;
         }
-        let st = STATE.lock().unwrap();
+        let st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -354,7 +382,11 @@ pub extern "C" fn C_GetMechanismList(
                 *pulCount = count;
                 return CKR_BUFFER_TOO_SMALL;
             }
-            ptr::copy_nonoverlapping(SUPPORTED_MECHANISMS.as_ptr(), pMechanismList, SUPPORTED_MECHANISMS.len());
+            ptr::copy_nonoverlapping(
+                SUPPORTED_MECHANISMS.as_ptr(),
+                pMechanismList,
+                SUPPORTED_MECHANISMS.len(),
+            );
             *pulCount = count;
         }
         CKR_OK
@@ -374,7 +406,7 @@ pub extern "C" fn C_GetMechanismInfo(
         if slotID != 0 {
             return CKR_SLOT_ID_INVALID;
         }
-        let st = STATE.lock().unwrap();
+        let st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -394,16 +426,17 @@ pub extern "C" fn C_GetMechanismInfo(
             CKM_ECDSA | CKM_ECDSA_SHA256 | CKM_ECDSA_SHA384 | CKM_ECDSA_SHA512 => {
                 CK_MECHANISM_INFO { ulMinKeySize: 256, ulMaxKeySize: 384, flags: CKF_SIGN | CKF_VERIFY }
             }
-            CKM_EDDSA => CK_MECHANISM_INFO { ulMinKeySize: 256, ulMaxKeySize: 256, flags: CKF_SIGN | CKF_VERIFY },
+            CKM_EDDSA => {
+                CK_MECHANISM_INFO { ulMinKeySize: 256, ulMaxKeySize: 256, flags: CKF_SIGN | CKF_VERIFY }
+            }
             CKM_AES_GCM | CKM_AES_CBC_PAD => {
                 CK_MECHANISM_INFO { ulMinKeySize: 128, ulMaxKeySize: 256, flags: CKF_ENCRYPT | CKF_DECRYPT }
             }
             CKM_SHA256 | CKM_SHA384 | CKM_SHA512 => {
                 CK_MECHANISM_INFO { ulMinKeySize: 0, ulMaxKeySize: 0, flags: CKF_DIGEST }
             }
-            CKM_CK_ML_DSA => CK_MECHANISM_INFO { ulMinKeySize: 65, ulMaxKeySize: 87, flags: CKF_SIGN | CKF_VERIFY },
-            CKM_CK_ML_KEM_ENCAPSULATE | CKM_CK_ML_KEM_DECAPSULATE => {
-                CK_MECHANISM_INFO { ulMinKeySize: 768, ulMaxKeySize: 1024, flags: CKF_ENCRYPT | CKF_DECRYPT }
+            CKM_CK_ML_DSA => {
+                CK_MECHANISM_INFO { ulMinKeySize: 65, ulMaxKeySize: 87, flags: CKF_SIGN | CKF_VERIFY }
             }
             _ => return CKR_MECHANISM_INVALID,
         };
@@ -433,7 +466,7 @@ pub extern "C" fn C_OpenSession(
         if flags & CKF_RW_SESSION != 0 {
             return CKR_TOKEN_WRITE_PROTECTED;
         }
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -443,7 +476,7 @@ pub extern "C" fn C_OpenSession(
         };
         let handle = st.next_session_handle;
         st.next_session_handle += 1;
-        st.sessions.insert(handle, Session::new(handle, cfg));
+        st.sessions.insert(handle, Arc::new(Mutex::new(Session::new(cfg))));
         unsafe { *phSession = handle };
         CKR_OK
     })
@@ -452,7 +485,7 @@ pub extern "C" fn C_OpenSession(
 #[no_mangle]
 pub extern "C" fn C_CloseSession(hSession: CK_SESSION_HANDLE) -> CK_RV {
     ffi_guard(|| {
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -469,7 +502,7 @@ pub extern "C" fn C_CloseAllSessions(slotID: CK_SLOT_ID) -> CK_RV {
         if slotID != 0 {
             return CKR_SLOT_ID_INVALID;
         }
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_global();
         if let Err(rv) = st.check_ready() {
             return rv;
         }
@@ -484,17 +517,19 @@ pub extern "C" fn C_GetSessionInfo(hSession: CK_SESSION_HANDLE, pInfo: *mut CK_S
         if pInfo.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let sess = lock_session(&sess_arc);
         unsafe {
             *pInfo = CK_SESSION_INFO {
                 slotID: 0,
-                state: if sess.logged_in { CKS_RO_USER_FUNCTIONS } else { CKS_RO_PUBLIC_SESSION },
+                state: if sess.logged_in {
+                    CKS_RO_USER_FUNCTIONS
+                } else {
+                    CKS_RO_PUBLIC_SESSION
+                },
                 flags: CKF_SERIAL_SESSION,
                 ulDeviceError: 0,
             };
@@ -517,16 +552,16 @@ pub extern "C" fn C_Login(
         if userType != CKU_USER {
             return CKR_USER_TYPE_INVALID;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         if sess.logged_in {
             return CKR_USER_ALREADY_LOGGED_IN;
         }
+        // Authentication is enforced by the mTLS client certificate configured in pkcs11.json;
+        // PIN is accepted as a no-op per the CryptKeeper PKCS#11 design brief.
         sess.logged_in = true;
         CKR_OK
     })
@@ -535,13 +570,11 @@ pub extern "C" fn C_Login(
 #[no_mangle]
 pub extern "C" fn C_Logout(hSession: CK_SESSION_HANDLE) -> CK_RV {
     ffi_guard(|| {
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         if !sess.logged_in {
             return CKR_USER_NOT_LOGGED_IN;
         }
@@ -564,13 +597,11 @@ pub extern "C" fn C_FindObjectsInit(
         if ulCount > 0 && pTemplate.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         if sess.find_op.is_some() {
             return CKR_OPERATION_ACTIVE;
         }
@@ -634,6 +665,7 @@ pub extern "C" fn C_FindObjectsInit(
             Err(e) => return map_kmip_err(e, CKR_DEVICE_ERROR),
         };
 
+        let logged_in = sess.logged_in;
         let mut matches = Vec::new();
         for uid_item in resp.find_all(ttlv::TAG_UNIQUE_IDENTIFIER) {
             let Some(uid) = uid_item.as_str() else { continue };
@@ -642,19 +674,29 @@ pub extern "C" fn C_FindObjectsInit(
                     continue;
                 }
             }
-            if let Ok(h) = sess.resolve_kmip_object(uid) {
-                if let Some(obj) = sess.objects.get(&h) {
-                    // Only expose Active (KMIP State=2) keys in PKCS#11 discovery.
-                    if obj.kmip_state != 2 {
-                        continue;
+            if let Ok(handles) = sess.resolve_kmip_objects(uid) {
+                for h in handles {
+                    if let Some(obj) = sess.objects.get(&h) {
+                        // Only expose Active (KMIP State=2) keys in PKCS#11 discovery.
+                        if obj.kmip_state != 2 {
+                            continue;
+                        }
+                        // PKCS#11 spec: private objects (CKA_PRIVATE=TRUE) must not be
+                        // visible in a public (unauthenticated) session.
+                        if !logged_in && obj.obj_class != CKO_PUBLIC_KEY {
+                            continue;
+                        }
+                        if filter_class.map_or(false, |c| c != obj.obj_class) {
+                            continue;
+                        }
+                        if filter_key_type.map_or(false, |kt| kt != obj.key_type) {
+                            continue;
+                        }
+                        if filter_label.as_deref().map_or(false, |l| l != obj.label) {
+                            continue;
+                        }
+                        matches.push(h);
                     }
-                    if filter_class.map_or(false, |c| c != obj.obj_class) {
-                        continue;
-                    }
-                    if filter_key_type.map_or(false, |kt| kt != obj.key_type) {
-                        continue;
-                    }
-                    matches.push(h);
                 }
             }
         }
@@ -674,25 +716,23 @@ pub extern "C" fn C_FindObjects(
         if pulObjectCount.is_null() || (ulMaxObjectCount > 0 && phObject.is_null()) {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref mut op) = sess.find_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
         let remaining = op.matches.len().saturating_sub(op.cursor);
         let take = remaining.min(ulMaxObjectCount as usize);
-        unsafe {
-            for i in 0..take {
-                *phObject.add(i) = op.matches[op.cursor + i];
+        if take > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(op.matches[op.cursor..].as_ptr(), phObject, take);
             }
-            *pulObjectCount = take as CK_ULONG;
+            op.cursor += take;
         }
-        op.cursor += take;
+        unsafe { *pulObjectCount = take as CK_ULONG };
         CKR_OK
     })
 }
@@ -700,13 +740,11 @@ pub extern "C" fn C_FindObjects(
 #[no_mangle]
 pub extern "C" fn C_FindObjectsFinal(hSession: CK_SESSION_HANDLE) -> CK_RV {
     ffi_guard(|| {
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         if sess.find_op.take().is_none() {
             return CKR_OPERATION_NOT_INITIALIZED;
         }
@@ -720,7 +758,8 @@ fn write_attr(attr: &mut CK_ATTRIBUTE, data: &[u8]) -> CK_RV {
         return CKR_OK;
     }
     if (attr.ulValueLen as usize) < data.len() {
-        attr.ulValueLen = CK_UNAVAILABLE_INFORMATION;
+        // PKCS#11 v2.40 §5.7: set ulValueLen to the required length on CKR_BUFFER_TOO_SMALL.
+        attr.ulValueLen = data.len() as CK_ULONG;
         return CKR_BUFFER_TOO_SMALL;
     }
     unsafe {
@@ -728,6 +767,16 @@ fn write_attr(attr: &mut CK_ATTRIBUTE, data: &[u8]) -> CK_RV {
     }
     attr.ulValueLen = data.len() as CK_ULONG;
     CKR_OK
+}
+
+fn write_opt_attr(attr: &mut CK_ATTRIBUTE, data: Option<&[u8]>) -> CK_RV {
+    match data {
+        Some(bytes) => write_attr(attr, bytes),
+        None => {
+            attr.ulValueLen = CK_UNAVAILABLE_INFORMATION;
+            CKR_ATTRIBUTE_TYPE_INVALID
+        }
+    }
 }
 
 #[no_mangle]
@@ -741,29 +790,31 @@ pub extern "C" fn C_GetAttributeValue(
         if ulCount > 0 && pTemplate.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let sess = lock_session(&sess_arc);
         let Some(obj) = sess.objects.get(&hObject) else {
             return CKR_OBJECT_HANDLE_INVALID;
         };
+        if !sess.logged_in && obj.obj_class != CKO_PUBLIC_KEY {
+            return CKR_OBJECT_HANDLE_INVALID;
+        }
 
         let attrs = unsafe { slice::from_raw_parts_mut(pTemplate, ulCount as usize) };
         let mut worst_rv = CKR_OK;
+        let is_pub = obj.obj_class == CKO_PUBLIC_KEY;
 
         for a in attrs.iter_mut() {
             let rv = match a.type_ {
                 CKA_CLASS => write_attr(a, &obj.obj_class.to_ne_bytes()),
                 CKA_TOKEN => write_attr(a, &[CK_TRUE]),
-                CKA_PRIVATE => write_attr(a, &[if obj.obj_class == CKO_PUBLIC_KEY { CK_FALSE } else { CK_TRUE }]),
-                CKA_SENSITIVE => write_attr(a, &[CK_TRUE]),
-                CKA_ALWAYS_SENSITIVE => write_attr(a, &[CK_TRUE]),
-                CKA_EXTRACTABLE => write_attr(a, &[CK_FALSE]),
-                CKA_NEVER_EXTRACTABLE => write_attr(a, &[CK_TRUE]),
+                CKA_PRIVATE => write_attr(a, &[if is_pub { CK_FALSE } else { CK_TRUE }]),
+                CKA_SENSITIVE => write_attr(a, &[if is_pub { CK_FALSE } else { CK_TRUE }]),
+                CKA_ALWAYS_SENSITIVE => write_attr(a, &[if is_pub { CK_FALSE } else { CK_TRUE }]),
+                CKA_EXTRACTABLE => write_attr(a, &[if is_pub { CK_TRUE } else { CK_FALSE }]),
+                CKA_NEVER_EXTRACTABLE => write_attr(a, &[if is_pub { CK_FALSE } else { CK_TRUE }]),
                 CKA_LOCAL => write_attr(a, &[CK_TRUE]),
                 CKA_MODIFIABLE => write_attr(a, &[CK_FALSE]),
                 CKA_COPYABLE => write_attr(a, &[CK_FALSE]),
@@ -772,18 +823,48 @@ pub extern "C" fn C_GetAttributeValue(
                 CKA_LABEL => write_attr(a, obj.label.as_bytes()),
                 CKA_ID => write_attr(a, obj.kmip_uid.as_bytes()),
                 CKA_KEY_TYPE => write_attr(a, &obj.key_type.to_ne_bytes()),
-                // Usage attributes derived strictly from KMIP Cryptographic Usage Mask
-                CKA_SIGN => write_attr(a, &[if obj.usage_mask & 0x01 != 0 { CK_TRUE } else { CK_FALSE }]),
+                // Usage attributes derived from KMIP Cryptographic Usage Mask & object class
+                CKA_SIGN => write_attr(
+                    a,
+                    &[if !is_pub && (obj.usage_mask & 0x01 != 0) { CK_TRUE } else { CK_FALSE }],
+                ),
                 CKA_SIGN_RECOVER => write_attr(a, &[CK_FALSE]),
-                CKA_VERIFY => write_attr(a, &[if obj.usage_mask & 0x02 != 0 { CK_TRUE } else { CK_FALSE }]),
+                CKA_VERIFY => write_attr(
+                    a,
+                    &[if obj.usage_mask & 0x02 != 0 { CK_TRUE } else { CK_FALSE }],
+                ),
                 CKA_VERIFY_RECOVER => write_attr(a, &[CK_FALSE]),
-                CKA_ENCRYPT => write_attr(a, &[if obj.usage_mask & 0x04 != 0 { CK_TRUE } else { CK_FALSE }]),
-                CKA_DECRYPT => write_attr(a, &[if obj.usage_mask & 0x08 != 0 { CK_TRUE } else { CK_FALSE }]),
+                CKA_ENCRYPT => write_attr(
+                    a,
+                    &[if obj.usage_mask & 0x04 != 0 { CK_TRUE } else { CK_FALSE }],
+                ),
+                CKA_DECRYPT => write_attr(
+                    a,
+                    &[if !is_pub && (obj.usage_mask & 0x08 != 0) { CK_TRUE } else { CK_FALSE }],
+                ),
                 CKA_WRAP => write_attr(a, &[CK_FALSE]),
                 CKA_UNWRAP => write_attr(a, &[CK_FALSE]),
                 CKA_DERIVE => write_attr(a, &[CK_FALSE]),
-                CKA_MODULUS_BITS => write_attr(a, &(obj.key_bits as CK_ULONG).to_ne_bytes()),
-                CKA_VALUE_LEN => write_attr(a, &((obj.key_bits / 8) as CK_ULONG).to_ne_bytes()),
+                CKA_MODULUS => write_opt_attr(a, obj.pub_attrs.modulus.as_deref()),
+                CKA_PUBLIC_EXPONENT => write_opt_attr(a, obj.pub_attrs.public_exponent.as_deref()),
+                CKA_MODULUS_BITS => {
+                    if obj.key_type == CKK_RSA {
+                        write_attr(a, &(obj.key_bits as CK_ULONG).to_ne_bytes())
+                    } else {
+                        a.ulValueLen = CK_UNAVAILABLE_INFORMATION;
+                        CKR_ATTRIBUTE_TYPE_INVALID
+                    }
+                }
+                CKA_EC_PARAMS => write_opt_attr(a, obj.pub_attrs.ec_params.as_deref()),
+                CKA_EC_POINT => write_opt_attr(a, obj.pub_attrs.ec_point.as_deref()),
+                CKA_VALUE_LEN => {
+                    if obj.obj_class == CKO_SECRET_KEY {
+                        write_attr(a, &((obj.key_bits / 8) as CK_ULONG).to_ne_bytes())
+                    } else {
+                        a.ulValueLen = CK_UNAVAILABLE_INFORMATION;
+                        CKR_ATTRIBUTE_TYPE_INVALID
+                    }
+                }
                 _ => {
                     a.ulValueLen = CK_UNAVAILABLE_INFORMATION;
                     CKR_ATTRIBUTE_TYPE_INVALID
@@ -807,13 +888,11 @@ pub extern "C" fn C_DigestInit(hSession: CK_SESSION_HANDLE, pMechanism: CK_MECHA
         if pMechanism.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let mech = unsafe { (*pMechanism).mechanism };
         match DigestOp::new(mech) {
             Ok(op) => {
@@ -837,13 +916,11 @@ pub extern "C" fn C_Digest(
         if pulDigestLen.is_null() || (ulDataLen > 0 && pData.is_null()) {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref op) = sess.digest_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
@@ -882,13 +959,11 @@ pub extern "C" fn C_DigestUpdate(
         if ulPartLen > 0 && pPart.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref mut op) = sess.digest_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
@@ -910,13 +985,11 @@ pub extern "C" fn C_DigestFinal(
         if pulDigestLen.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref op) = sess.digest_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
@@ -941,6 +1014,155 @@ pub extern "C" fn C_DigestFinal(
 }
 
 // ============================================================================
+// Mechanism Translation Helpers (PKCS#11 -> OASIS KMIP CryptographicParameters)
+// ============================================================================
+
+fn ckm_hash_to_kmip(hash_mech: CK_MECHANISM_TYPE) -> Option<u32> {
+    match hash_mech {
+        CKM_SHA256 => Some(ttlv::HASH_SHA256),
+        CKM_SHA384 => Some(ttlv::HASH_SHA384),
+        CKM_SHA512 => Some(ttlv::HASH_SHA512),
+        _ => None,
+    }
+}
+
+fn validate_sign_mech(obj: &KeyObject, mech: CK_MECHANISM_TYPE) -> Result<(), CK_RV> {
+    match (obj.key_type, mech) {
+        (
+            CKK_RSA,
+            CKM_RSA_PKCS
+            | CKM_SHA256_RSA_PKCS
+            | CKM_SHA384_RSA_PKCS
+            | CKM_SHA512_RSA_PKCS
+            | CKM_RSA_PKCS_PSS
+            | CKM_SHA256_RSA_PKCS_PSS
+            | CKM_SHA384_RSA_PKCS_PSS
+            | CKM_SHA512_RSA_PKCS_PSS,
+        ) => Ok(()),
+        (CKK_EC, CKM_ECDSA | CKM_ECDSA_SHA256 | CKM_ECDSA_SHA384 | CKM_ECDSA_SHA512) => Ok(()),
+        (CKK_EC_EDWARDS, CKM_EDDSA) => Ok(()),
+        (CKK_CK_ML_DSA, CKM_CK_ML_DSA) => Ok(()),
+        (_, m) if SUPPORTED_MECHANISMS.contains(&m) => Err(CKR_KEY_TYPE_INCONSISTENT),
+        _ => Err(CKR_MECHANISM_INVALID),
+    }
+}
+
+fn parse_pss_params(
+    pMechanism: CK_MECHANISM_PTR,
+) -> Result<(Option<CK_MECHANISM_TYPE>, Option<u32>), CK_RV> {
+    let mech = unsafe { &*pMechanism };
+    if matches!(
+        mech.mechanism,
+        CKM_RSA_PKCS_PSS
+            | CKM_SHA256_RSA_PKCS_PSS
+            | CKM_SHA384_RSA_PKCS_PSS
+            | CKM_SHA512_RSA_PKCS_PSS
+    ) {
+        if mech.pParameter.is_null() {
+            if mech.mechanism == CKM_RSA_PKCS_PSS {
+                return Err(CKR_MECHANISM_PARAM_INVALID);
+            }
+            return Ok((None, None));
+        }
+        if (mech.ulParameterLen as usize) != std::mem::size_of::<CK_RSA_PKCS_PSS_PARAMS>() {
+            return Err(CKR_MECHANISM_PARAM_INVALID);
+        }
+        let p = unsafe { *(mech.pParameter as *const CK_RSA_PKCS_PSS_PARAMS) };
+        if ckm_hash_to_kmip(p.hashAlg).is_none() {
+            return Err(CKR_MECHANISM_PARAM_INVALID);
+        }
+        Ok((Some(p.hashAlg), Some(p.sLen as u32)))
+    } else {
+        Ok((None, None))
+    }
+}
+
+/// Builds the KMIP CryptographicParameters + data tag (TagData vs TagDigestedData)
+/// for Sign / SignatureVerify.
+fn build_sign_kmip_payload(
+    uid: String,
+    op: &SignVerifyOp,
+    msg: Vec<u8>,
+) -> Result<Vec<Item>, CK_RV> {
+    let mut cp_children: Vec<Item> = Vec::new();
+    let is_digested = match op.mechanism {
+        CKM_RSA_PKCS => {
+            cp_children.push(Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PKCS1V15));
+            true // Caller passes DER DigestInfo (or raw pre-hashed bytes)
+        }
+        CKM_SHA256_RSA_PKCS => {
+            cp_children.push(Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PKCS1V15));
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, ttlv::HASH_SHA256));
+            false
+        }
+        CKM_SHA384_RSA_PKCS => {
+            cp_children.push(Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PKCS1V15));
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, ttlv::HASH_SHA384));
+            false
+        }
+        CKM_SHA512_RSA_PKCS => {
+            cp_children.push(Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PKCS1V15));
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, ttlv::HASH_SHA512));
+            false
+        }
+        CKM_RSA_PKCS_PSS => {
+            let h = op.pss_hash.and_then(ckm_hash_to_kmip).unwrap_or(ttlv::HASH_SHA256);
+            cp_children.push(Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PSS));
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, h));
+            if let Some(sl) = op.pss_salt_len {
+                if sl > 0 {
+                    cp_children.push(Item::int(ttlv::TAG_SALT_LENGTH, sl as i32));
+                }
+            }
+            true
+        }
+        CKM_SHA256_RSA_PKCS_PSS | CKM_SHA384_RSA_PKCS_PSS | CKM_SHA512_RSA_PKCS_PSS => {
+            let default_h = match op.mechanism {
+                CKM_SHA384_RSA_PKCS_PSS => ttlv::HASH_SHA384,
+                CKM_SHA512_RSA_PKCS_PSS => ttlv::HASH_SHA512,
+                _ => ttlv::HASH_SHA256,
+            };
+            let h = op.pss_hash.and_then(ckm_hash_to_kmip).unwrap_or(default_h);
+            cp_children.push(Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PSS));
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, h));
+            if let Some(sl) = op.pss_salt_len {
+                if sl > 0 {
+                    cp_children.push(Item::int(ttlv::TAG_SALT_LENGTH, sl as i32));
+                }
+            }
+            false
+        }
+        CKM_ECDSA => true, // Raw pre-hashed digest
+        CKM_ECDSA_SHA256 => {
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, ttlv::HASH_SHA256));
+            false
+        }
+        CKM_ECDSA_SHA384 => {
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, ttlv::HASH_SHA384));
+            false
+        }
+        CKM_ECDSA_SHA512 => {
+            cp_children.push(Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, ttlv::HASH_SHA512));
+            false
+        }
+        CKM_EDDSA | CKM_CK_ML_DSA => false,
+        _ => return Err(CKR_MECHANISM_INVALID),
+    };
+
+    let mut payload = vec![Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid)];
+    if !cp_children.is_empty() {
+        payload.push(Item::structure(ttlv::TAG_CRYPTOGRAPHIC_PARAMETERS, cp_children));
+    }
+    let data_tag = if is_digested {
+        ttlv::TAG_DIGESTED_DATA
+    } else {
+        ttlv::TAG_DATA
+    };
+    payload.push(Item::bytes(data_tag, msg));
+    Ok(payload)
+}
+
+// ============================================================================
 // Sign & Verify (Single-shot + 16 MiB Buffered Multipart -> Single KMIP Call)
 // ============================================================================
 
@@ -954,20 +1176,30 @@ pub extern "C" fn C_SignInit(
         if pMechanism.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
+        };
+        let mut sess = lock_session(&sess_arc);
+        if !sess.logged_in {
+            return CKR_USER_NOT_LOGGED_IN;
+        }
+        let Some(obj) = sess.objects.get(&hKey) else {
+            return CKR_KEY_HANDLE_INVALID;
+        };
+        let mech = unsafe { (*pMechanism).mechanism };
+        if let Err(rv) = validate_sign_mech(obj, mech) {
             return rv;
         }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let (pss_hash, pss_salt_len) = match parse_pss_params(pMechanism) {
+            Ok(p) => p,
+            Err(rv) => return rv,
         };
-        if !sess.objects.contains_key(&hKey) {
-            return CKR_KEY_HANDLE_INVALID;
-        }
-        let mech = unsafe { (*pMechanism).mechanism };
         sess.sign_op = Some(SignVerifyOp {
             key_handle: hKey,
             mechanism: mech,
+            pss_hash,
+            pss_salt_len,
             buffer: Vec::new(),
         });
         CKR_OK
@@ -988,6 +1220,8 @@ fn finish_sign(
         return CKR_KEY_HANDLE_INVALID;
     };
     let uid = obj.kmip_uid.clone();
+    let key_type = obj.key_type;
+    let key_bits = obj.key_bits;
     let mut msg = op.buffer.clone();
     msg.extend_from_slice(extra);
     if msg.len() > MAX_MULTIPART_BYTES {
@@ -995,34 +1229,48 @@ fn finish_sign(
         return CKR_DATA_LEN_RANGE;
     }
 
-    let resp = match sess.conn.call(
-        ttlv::OP_SIGN,
-        vec![
-            Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid),
-            Item::bytes(ttlv::TAG_DATA, msg),
-        ],
-    ) {
+    let payload = match build_sign_kmip_payload(uid, op, msg) {
+        Ok(p) => p,
+        Err(rv) => {
+            sess.sign_op = None;
+            return rv;
+        }
+    };
+
+    let resp = match sess.conn.call(ttlv::OP_SIGN, payload) {
         Ok(r) => r,
         Err(e) => {
             sess.sign_op = None;
             return map_kmip_err(e, CKR_KEY_HANDLE_INVALID);
         }
     };
-    let Some(sig) = resp.find(ttlv::TAG_SIGNATURE_DATA).and_then(|i| i.as_bytes()) else {
+    let Some(raw_sig) = resp.find(ttlv::TAG_SIGNATURE_DATA).and_then(|i| i.as_bytes()) else {
         sess.sign_op = None;
         return CKR_FUNCTION_FAILED;
     };
+
+    // PKCS#11 v2.40 §2.3.1: ECDSA signatures must be fixed-width r || s, not ASN.1 DER.
+    let sig_buf: Vec<u8> = if key_type == CKK_EC {
+        let coord_len = ((key_bits as usize) + 7) / 8;
+        match ecdsa_der_to_raw(raw_sig, coord_len) {
+            Some(rs) => rs,
+            None => raw_sig.to_vec(),
+        }
+    } else {
+        raw_sig.to_vec()
+    };
+
     unsafe {
         if pSignature.is_null() {
-            *pulSignatureLen = sig.len() as CK_ULONG;
+            *pulSignatureLen = sig_buf.len() as CK_ULONG;
             return CKR_OK;
         }
-        if (*pulSignatureLen as usize) < sig.len() {
-            *pulSignatureLen = sig.len() as CK_ULONG;
+        if (*pulSignatureLen as usize) < sig_buf.len() {
+            *pulSignatureLen = sig_buf.len() as CK_ULONG;
             return CKR_BUFFER_TOO_SMALL;
         }
-        ptr::copy_nonoverlapping(sig.as_ptr(), pSignature, sig.len());
-        *pulSignatureLen = sig.len() as CK_ULONG;
+        ptr::copy_nonoverlapping(sig_buf.as_ptr(), pSignature, sig_buf.len());
+        *pulSignatureLen = sig_buf.len() as CK_ULONG;
     }
     sess.sign_op = None;
     CKR_OK
@@ -1040,19 +1288,17 @@ pub extern "C" fn C_Sign(
         if pulSignatureLen.is_null() || (ulDataLen > 0 && pData.is_null()) {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let input = if ulDataLen > 0 {
             unsafe { slice::from_raw_parts(pData, ulDataLen as usize) }
         } else {
             &[]
         };
-        finish_sign(sess, input, pSignature, pulSignatureLen)
+        finish_sign(&mut sess, input, pSignature, pulSignatureLen)
     })
 }
 
@@ -1066,13 +1312,11 @@ pub extern "C" fn C_SignUpdate(
         if ulPartLen > 0 && pPart.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref mut op) = sess.sign_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
@@ -1097,14 +1341,12 @@ pub extern "C" fn C_SignFinal(
         if pulSignatureLen.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
-        finish_sign(sess, &[], pSignature, pulSignatureLen)
+        let mut sess = lock_session(&sess_arc);
+        finish_sign(&mut sess, &[], pSignature, pulSignatureLen)
     })
 }
 
@@ -1118,20 +1360,27 @@ pub extern "C" fn C_VerifyInit(
         if pMechanism.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
+        };
+        let mut sess = lock_session(&sess_arc);
+        let Some(obj) = sess.objects.get(&hKey) else {
+            return CKR_KEY_HANDLE_INVALID;
+        };
+        let mech = unsafe { (*pMechanism).mechanism };
+        if let Err(rv) = validate_sign_mech(obj, mech) {
             return rv;
         }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let (pss_hash, pss_salt_len) = match parse_pss_params(pMechanism) {
+            Ok(p) => p,
+            Err(rv) => return rv,
         };
-        if !sess.objects.contains_key(&hKey) {
-            return CKR_KEY_HANDLE_INVALID;
-        }
-        let mech = unsafe { (*pMechanism).mechanism };
         sess.verify_op = Some(SignVerifyOp {
             key_handle: hKey,
             mechanism: mech,
+            pss_hash,
+            pss_salt_len,
             buffer: Vec::new(),
         });
         CKR_OK
@@ -1145,19 +1394,28 @@ fn finish_verify(sess: &mut Session, extra: &[u8], sig: &[u8]) -> CK_RV {
     let Some(obj) = sess.objects.get(&op.key_handle) else {
         return CKR_KEY_HANDLE_INVALID;
     };
-    let mut msg = op.buffer;
+    let uid = obj.kmip_uid.clone();
+    let key_type = obj.key_type;
+    let mut msg = op.buffer.clone();
     msg.extend_from_slice(extra);
     if msg.len() > MAX_MULTIPART_BYTES {
         return CKR_DATA_LEN_RANGE;
     }
-    let resp = match sess.conn.call(
-        ttlv::OP_SIGNATURE_VERIFY,
-        vec![
-            Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, obj.kmip_uid.clone()),
-            Item::bytes(ttlv::TAG_DATA, msg),
-            Item::bytes(ttlv::TAG_SIGNATURE_DATA, sig.to_vec()),
-        ],
-    ) {
+
+    let mut payload = match build_sign_kmip_payload(uid, &op, msg) {
+        Ok(p) => p,
+        Err(rv) => return rv,
+    };
+
+    // Convert PKCS#11 raw r||s ECDSA signature to ASN.1 DER for KMIP server
+    let wire_sig = if key_type == CKK_EC {
+        ecdsa_raw_to_der(sig).unwrap_or_else(|| sig.to_vec())
+    } else {
+        sig.to_vec()
+    };
+    payload.push(Item::bytes(ttlv::TAG_SIGNATURE_DATA, wire_sig));
+
+    let resp = match sess.conn.call(ttlv::OP_SIGNATURE_VERIFY, payload) {
         Ok(r) => r,
         Err(e) => return map_kmip_err(e, CKR_KEY_HANDLE_INVALID),
     };
@@ -1185,20 +1443,18 @@ pub extern "C" fn C_Verify(
         if (ulDataLen > 0 && pData.is_null()) || pSignature.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let input = if ulDataLen > 0 {
             unsafe { slice::from_raw_parts(pData, ulDataLen as usize) }
         } else {
             &[]
         };
         let sig = unsafe { slice::from_raw_parts(pSignature, ulSignatureLen as usize) };
-        finish_verify(sess, input, sig)
+        finish_verify(&mut sess, input, sig)
     })
 }
 
@@ -1212,13 +1468,11 @@ pub extern "C" fn C_VerifyUpdate(
         if ulPartLen > 0 && pPart.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref mut op) = sess.verify_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
@@ -1243,21 +1497,102 @@ pub extern "C" fn C_VerifyFinal(
         if pSignature.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let sig = unsafe { slice::from_raw_parts(pSignature, ulSignatureLen as usize) };
-        finish_verify(sess, &[], sig)
+        finish_verify(&mut sess, &[], sig)
     })
 }
 
 // ============================================================================
-// Encrypt & Decrypt (Single-shot -> KMIP Encrypt / Decrypt)
+// Encrypt & Decrypt (PKCS#11-shaped AES-GCM, AES-CBC-PAD, RSA-OAEP)
 // ============================================================================
+
+fn parse_cipher_op(
+    obj: &KeyObject,
+    hKey: CK_OBJECT_HANDLE,
+    pMechanism: CK_MECHANISM_PTR,
+) -> Result<EncryptDecryptOp, CK_RV> {
+    let mech = unsafe { &*pMechanism };
+    match (obj.key_type, mech.mechanism) {
+        (CKK_AES, CKM_AES_GCM) => {
+            if mech.pParameter.is_null()
+                || (mech.ulParameterLen as usize) != std::mem::size_of::<CK_GCM_PARAMS>()
+            {
+                return Err(CKR_MECHANISM_PARAM_INVALID);
+            }
+            let p = unsafe { *(mech.pParameter as *const CK_GCM_PARAMS) };
+            let iv = if p.ulIvLen > 0 {
+                if p.pIv.is_null() {
+                    return Err(CKR_MECHANISM_PARAM_INVALID);
+                }
+                unsafe { slice::from_raw_parts(p.pIv, p.ulIvLen as usize).to_vec() }
+            } else {
+                return Err(CKR_MECHANISM_PARAM_INVALID);
+            };
+            let aad = if p.ulAADLen > 0 {
+                if p.pAAD.is_null() {
+                    return Err(CKR_MECHANISM_PARAM_INVALID);
+                }
+                unsafe { slice::from_raw_parts(p.pAAD, p.ulAADLen as usize).to_vec() }
+            } else {
+                Vec::new()
+            };
+            let tag_bits = if p.ulTagBits == 0 { 128 } else { p.ulTagBits };
+            if tag_bits < 96 || tag_bits > 128 || tag_bits % 8 != 0 {
+                return Err(CKR_MECHANISM_PARAM_INVALID);
+            }
+            Ok(EncryptDecryptOp {
+                key_handle: hKey,
+                mechanism: CKM_AES_GCM,
+                iv,
+                aad,
+                tag_len: (tag_bits / 8) as usize,
+                oaep_hash: None,
+            })
+        }
+        (CKK_AES, CKM_AES_CBC_PAD) => {
+            if mech.pParameter.is_null() || mech.ulParameterLen != 16 {
+                return Err(CKR_MECHANISM_PARAM_INVALID);
+            }
+            let iv = unsafe { slice::from_raw_parts(mech.pParameter as *const u8, 16).to_vec() };
+            Ok(EncryptDecryptOp {
+                key_handle: hKey,
+                mechanism: CKM_AES_CBC_PAD,
+                iv,
+                aad: Vec::new(),
+                tag_len: 0,
+                oaep_hash: None,
+            })
+        }
+        (CKK_RSA, CKM_RSA_PKCS_OAEP) => {
+            let mut oaep_hash = Some(CKM_SHA256);
+            if !mech.pParameter.is_null() {
+                if (mech.ulParameterLen as usize) != std::mem::size_of::<CK_RSA_PKCS_OAEP_PARAMS>() {
+                    return Err(CKR_MECHANISM_PARAM_INVALID);
+                }
+                let p = unsafe { *(mech.pParameter as *const CK_RSA_PKCS_OAEP_PARAMS) };
+                if ckm_hash_to_kmip(p.hashAlg).is_none() {
+                    return Err(CKR_MECHANISM_PARAM_INVALID);
+                }
+                oaep_hash = Some(p.hashAlg);
+            }
+            Ok(EncryptDecryptOp {
+                key_handle: hKey,
+                mechanism: CKM_RSA_PKCS_OAEP,
+                iv: Vec::new(),
+                aad: Vec::new(),
+                tag_len: 0,
+                oaep_hash,
+            })
+        }
+        (_, m) if SUPPORTED_MECHANISMS.contains(&m) => Err(CKR_KEY_TYPE_INCONSISTENT),
+        _ => Err(CKR_MECHANISM_INVALID),
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn C_EncryptInit(
@@ -1269,18 +1604,19 @@ pub extern "C" fn C_EncryptInit(
         if pMechanism.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
-        if !sess.objects.contains_key(&hKey) {
+        let mut sess = lock_session(&sess_arc);
+        let Some(obj) = sess.objects.get(&hKey) else {
             return CKR_KEY_HANDLE_INVALID;
-        }
-        let mech = unsafe { (*pMechanism).mechanism };
-        sess.encrypt_op = Some(EncryptDecryptOp { key_handle: hKey, mechanism: mech });
+        };
+        let op = match parse_cipher_op(obj, hKey, pMechanism) {
+            Ok(o) => o,
+            Err(rv) => return rv,
+        };
+        sess.encrypt_op = Some(op);
         CKR_OK
     })
 }
@@ -1297,13 +1633,11 @@ pub extern "C" fn C_Encrypt(
         if pulEncryptedDataLen.is_null() || (ulDataLen > 0 && pData.is_null()) {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref op) = sess.encrypt_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
@@ -1312,18 +1646,63 @@ pub extern "C" fn C_Encrypt(
             return CKR_KEY_HANDLE_INVALID;
         };
         let uid = obj.kmip_uid.clone();
+        let mech = op.mechanism;
+        let iv = op.iv.clone();
+        let aad = op.aad.clone();
+        let tag_len = op.tag_len;
+        let oaep_hash = op.oaep_hash;
+
         let input = if ulDataLen > 0 {
             unsafe { slice::from_raw_parts(pData, ulDataLen as usize) }
         } else {
             &[]
         };
-        let resp = match sess.conn.call(
-            ttlv::OP_ENCRYPT,
-            vec![
-                Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid),
-                Item::bytes(ttlv::TAG_DATA, input.to_vec()),
-            ],
-        ) {
+
+        let mut payload = vec![Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid)];
+        match mech {
+            CKM_AES_GCM => {
+                payload.push(Item::structure(
+                    ttlv::TAG_CRYPTOGRAPHIC_PARAMETERS,
+                    vec![
+                        Item::enumeration(ttlv::TAG_BLOCK_CIPHER_MODE, ttlv::MODE_GCM),
+                        Item::int(ttlv::TAG_TAG_LENGTH, tag_len as i32),
+                    ],
+                ));
+                payload.push(Item::bytes(ttlv::TAG_DATA, input.to_vec()));
+                payload.push(Item::bytes(ttlv::TAG_IV_COUNTER_NONCE, iv));
+                if !aad.is_empty() {
+                    payload.push(Item::bytes(ttlv::TAG_AUTH_ENC_ADDITIONAL_DATA, aad));
+                }
+            }
+            CKM_AES_CBC_PAD => {
+                payload.push(Item::structure(
+                    ttlv::TAG_CRYPTOGRAPHIC_PARAMETERS,
+                    vec![
+                        Item::enumeration(ttlv::TAG_BLOCK_CIPHER_MODE, ttlv::MODE_CBC),
+                        Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PKCS5),
+                    ],
+                ));
+                payload.push(Item::bytes(ttlv::TAG_DATA, input.to_vec()));
+                payload.push(Item::bytes(ttlv::TAG_IV_COUNTER_NONCE, iv));
+            }
+            CKM_RSA_PKCS_OAEP => {
+                let h = oaep_hash.and_then(ckm_hash_to_kmip).unwrap_or(ttlv::HASH_SHA256);
+                payload.push(Item::structure(
+                    ttlv::TAG_CRYPTOGRAPHIC_PARAMETERS,
+                    vec![
+                        Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_OAEP),
+                        Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, h),
+                    ],
+                ));
+                payload.push(Item::bytes(ttlv::TAG_DATA, input.to_vec()));
+            }
+            _ => {
+                sess.encrypt_op = None;
+                return CKR_MECHANISM_INVALID;
+            }
+        }
+
+        let resp = match sess.conn.call(ttlv::OP_ENCRYPT, payload) {
             Ok(r) => r,
             Err(e) => {
                 sess.encrypt_op = None;
@@ -1334,17 +1713,28 @@ pub extern "C" fn C_Encrypt(
             sess.encrypt_op = None;
             return CKR_FUNCTION_FAILED;
         };
+
+        // PKCS#11 v2.40 §2.12.3: CKM_AES_GCM output MUST be ciphertext || auth_tag.
+        let mut out = ct.to_vec();
+        if mech == CKM_AES_GCM {
+            let Some(tag) = resp.find(ttlv::TAG_AUTH_ENC_TAG).and_then(|i| i.as_bytes()) else {
+                sess.encrypt_op = None;
+                return CKR_FUNCTION_FAILED;
+            };
+            out.extend_from_slice(tag);
+        }
+
         unsafe {
             if pEncryptedData.is_null() {
-                *pulEncryptedDataLen = ct.len() as CK_ULONG;
+                *pulEncryptedDataLen = out.len() as CK_ULONG;
                 return CKR_OK;
             }
-            if (*pulEncryptedDataLen as usize) < ct.len() {
-                *pulEncryptedDataLen = ct.len() as CK_ULONG;
+            if (*pulEncryptedDataLen as usize) < out.len() {
+                *pulEncryptedDataLen = out.len() as CK_ULONG;
                 return CKR_BUFFER_TOO_SMALL;
             }
-            ptr::copy_nonoverlapping(ct.as_ptr(), pEncryptedData, ct.len());
-            *pulEncryptedDataLen = ct.len() as CK_ULONG;
+            ptr::copy_nonoverlapping(out.as_ptr(), pEncryptedData, out.len());
+            *pulEncryptedDataLen = out.len() as CK_ULONG;
         }
         sess.encrypt_op = None;
         CKR_OK
@@ -1361,18 +1751,22 @@ pub extern "C" fn C_DecryptInit(
         if pMechanism.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
-        if !sess.objects.contains_key(&hKey) {
-            return CKR_KEY_HANDLE_INVALID;
+        let mut sess = lock_session(&sess_arc);
+        if !sess.logged_in {
+            return CKR_USER_NOT_LOGGED_IN;
         }
-        let mech = unsafe { (*pMechanism).mechanism };
-        sess.decrypt_op = Some(EncryptDecryptOp { key_handle: hKey, mechanism: mech });
+        let Some(obj) = sess.objects.get(&hKey) else {
+            return CKR_KEY_HANDLE_INVALID;
+        };
+        let op = match parse_cipher_op(obj, hKey, pMechanism) {
+            Ok(o) => o,
+            Err(rv) => return rv,
+        };
+        sess.decrypt_op = Some(op);
         CKR_OK
     })
 }
@@ -1389,13 +1783,11 @@ pub extern "C" fn C_Decrypt(
         if pulDataLen.is_null() || (ulEncryptedDataLen > 0 && pEncryptedData.is_null()) {
             return CKR_ARGUMENTS_BAD;
         }
-        let mut st = STATE.lock().unwrap();
-        if let Err(rv) = st.check_ready() {
-            return rv;
-        }
-        let Some(sess) = st.sessions.get_mut(&hSession) else {
-            return CKR_SESSION_HANDLE_INVALID;
+        let sess_arc = match get_session(hSession) {
+            Ok(s) => s,
+            Err(rv) => return rv,
         };
+        let mut sess = lock_session(&sess_arc);
         let Some(ref op) = sess.decrypt_op else {
             return CKR_OPERATION_NOT_INITIALIZED;
         };
@@ -1404,18 +1796,70 @@ pub extern "C" fn C_Decrypt(
             return CKR_KEY_HANDLE_INVALID;
         };
         let uid = obj.kmip_uid.clone();
+        let mech = op.mechanism;
+        let iv = op.iv.clone();
+        let aad = op.aad.clone();
+        let tag_len = op.tag_len;
+        let oaep_hash = op.oaep_hash;
+
         let input = if ulEncryptedDataLen > 0 {
             unsafe { slice::from_raw_parts(pEncryptedData, ulEncryptedDataLen as usize) }
         } else {
             &[]
         };
-        let resp = match sess.conn.call(
-            ttlv::OP_DECRYPT,
-            vec![
-                Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid),
-                Item::bytes(ttlv::TAG_DATA, input.to_vec()),
-            ],
-        ) {
+
+        let mut payload = vec![Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid)];
+        match mech {
+            CKM_AES_GCM => {
+                if input.len() < tag_len {
+                    sess.decrypt_op = None;
+                    return CKR_ENCRYPTED_DATA_INVALID;
+                }
+                let ct_len = input.len() - tag_len;
+                let (ct, tag) = input.split_at(ct_len);
+                payload.push(Item::structure(
+                    ttlv::TAG_CRYPTOGRAPHIC_PARAMETERS,
+                    vec![
+                        Item::enumeration(ttlv::TAG_BLOCK_CIPHER_MODE, ttlv::MODE_GCM),
+                        Item::int(ttlv::TAG_TAG_LENGTH, tag_len as i32),
+                    ],
+                ));
+                payload.push(Item::bytes(ttlv::TAG_DATA, ct.to_vec()));
+                payload.push(Item::bytes(ttlv::TAG_IV_COUNTER_NONCE, iv));
+                payload.push(Item::bytes(ttlv::TAG_AUTH_ENC_TAG, tag.to_vec()));
+                if !aad.is_empty() {
+                    payload.push(Item::bytes(ttlv::TAG_AUTH_ENC_ADDITIONAL_DATA, aad));
+                }
+            }
+            CKM_AES_CBC_PAD => {
+                payload.push(Item::structure(
+                    ttlv::TAG_CRYPTOGRAPHIC_PARAMETERS,
+                    vec![
+                        Item::enumeration(ttlv::TAG_BLOCK_CIPHER_MODE, ttlv::MODE_CBC),
+                        Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_PKCS5),
+                    ],
+                ));
+                payload.push(Item::bytes(ttlv::TAG_DATA, input.to_vec()));
+                payload.push(Item::bytes(ttlv::TAG_IV_COUNTER_NONCE, iv));
+            }
+            CKM_RSA_PKCS_OAEP => {
+                let h = oaep_hash.and_then(ckm_hash_to_kmip).unwrap_or(ttlv::HASH_SHA256);
+                payload.push(Item::structure(
+                    ttlv::TAG_CRYPTOGRAPHIC_PARAMETERS,
+                    vec![
+                        Item::enumeration(ttlv::TAG_PADDING_METHOD, ttlv::PADDING_OAEP),
+                        Item::enumeration(ttlv::TAG_HASHING_ALGORITHM, h),
+                    ],
+                ));
+                payload.push(Item::bytes(ttlv::TAG_DATA, input.to_vec()));
+            }
+            _ => {
+                sess.decrypt_op = None;
+                return CKR_MECHANISM_INVALID;
+            }
+        }
+
+        let resp = match sess.conn.call(ttlv::OP_DECRYPT, payload) {
             Ok(r) => r,
             Err(e) => {
                 sess.decrypt_op = None;
@@ -1455,7 +1899,6 @@ mod tests {
 
         assert_eq!(C_Initialize(ptr::null_mut()), CKR_OK);
 
-        // Slot list & mechanism list
         let mut slot_count: CK_ULONG = 0;
         assert_eq!(C_GetSlotList(CK_TRUE, ptr::null_mut(), &mut slot_count), CKR_OK);
         assert_eq!(slot_count, 1);
@@ -1475,5 +1918,17 @@ mod tests {
         );
 
         assert_eq!(C_Finalize(ptr::null_mut()), CKR_OK);
+    }
+
+    #[test]
+    fn write_attr_sets_required_len_on_too_small() {
+        let mut buf = [0u8; 2];
+        let mut attr = CK_ATTRIBUTE {
+            type_: CKA_LABEL,
+            pValue: buf.as_mut_ptr() as CK_VOID_PTR,
+            ulValueLen: buf.len() as CK_ULONG,
+        };
+        assert_eq!(write_attr(&mut attr, b"hello-world"), CKR_BUFFER_TOO_SMALL);
+        assert_eq!(attr.ulValueLen, 11);
     }
 }

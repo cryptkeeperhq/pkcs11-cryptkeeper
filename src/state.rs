@@ -1,15 +1,16 @@
 use crate::config::ModuleConfig;
 use crate::kmip_client::{KmipError, KmipSessionConn};
 use crate::pkcs11::*;
+use crate::pubkey::{parse_spki, PublicKeyAttrs};
 use crate::ttlv::{self, Item};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 pub const MAX_MULTIPART_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap per brief
 
 #[derive(Debug, Clone)]
 pub struct KeyObject {
-    pub handle: CK_OBJECT_HANDLE,
     pub kmip_uid: String,
     pub label: String,
     pub obj_class: CK_OBJECT_CLASS,
@@ -17,7 +18,7 @@ pub struct KeyObject {
     pub key_bits: u32,
     pub usage_mask: u32,
     pub kmip_state: u32,
-    pub is_pqc: bool,
+    pub pub_attrs: PublicKeyAttrs,
 }
 
 pub enum DigestOp {
@@ -61,12 +62,18 @@ impl DigestOp {
 pub struct SignVerifyOp {
     pub key_handle: CK_OBJECT_HANDLE,
     pub mechanism: CK_MECHANISM_TYPE,
+    pub pss_hash: Option<CK_MECHANISM_TYPE>,
+    pub pss_salt_len: Option<u32>,
     pub buffer: Vec<u8>,
 }
 
 pub struct EncryptDecryptOp {
     pub key_handle: CK_OBJECT_HANDLE,
     pub mechanism: CK_MECHANISM_TYPE,
+    pub iv: Vec<u8>,
+    pub aad: Vec<u8>,
+    pub tag_len: usize,
+    pub oaep_hash: Option<CK_MECHANISM_TYPE>,
 }
 
 pub struct FindOp {
@@ -75,11 +82,11 @@ pub struct FindOp {
 }
 
 pub struct Session {
-    pub handle: CK_SESSION_HANDLE,
     pub conn: KmipSessionConn,
     pub logged_in: bool,
     pub objects: HashMap<CK_OBJECT_HANDLE, KeyObject>,
-    pub uid_to_handle: HashMap<String, CK_OBJECT_HANDLE>,
+    /// Maps (kmip_uid, obj_class) -> stable session handle.
+    pub uid_to_handles: HashMap<String, Vec<CK_OBJECT_HANDLE>>,
     pub next_obj_handle: CK_OBJECT_HANDLE,
     pub find_op: Option<FindOp>,
     pub sign_op: Option<SignVerifyOp>,
@@ -90,13 +97,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(handle: CK_SESSION_HANDLE, cfg: ModuleConfig) -> Self {
+    pub fn new(cfg: ModuleConfig) -> Self {
         Self {
-            handle,
             conn: KmipSessionConn::new(cfg),
             logged_in: false,
             objects: HashMap::new(),
-            uid_to_handle: HashMap::new(),
+            uid_to_handles: HashMap::new(),
             next_obj_handle: 1,
             find_op: None,
             sign_op: None,
@@ -107,23 +113,48 @@ impl Session {
         }
     }
 
-    /// Loads or refreshes a KMIP key's attributes and returns a stable handle for the session.
-    pub fn resolve_kmip_object(&mut self, uid: &str) -> Result<CK_OBJECT_HANDLE, KmipError> {
-        if let Some(&h) = self.uid_to_handle.get(uid) {
-            return Ok(h);
+    fn fetch_public_key_attrs(&mut self, uid: &str) -> PublicKeyAttrs {
+        let resp = match self.conn.call(
+            ttlv::OP_GET,
+            vec![
+                Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid),
+                Item::enumeration(ttlv::TAG_KEY_FORMAT_TYPE, ttlv::KEY_FORMAT_X509),
+            ],
+        ) {
+            Ok(r) => r,
+            Err(_) => return PublicKeyAttrs::default(),
+        };
+        let spki = resp
+            .find(ttlv::TAG_PUBLIC_KEY)
+            .and_then(|pk| pk.find(ttlv::TAG_KEY_BLOCK))
+            .and_then(|kb| kb.find(ttlv::TAG_KEY_VALUE))
+            .and_then(|kv| kv.find(ttlv::TAG_KEY_MATERIAL))
+            .and_then(|km| km.as_bytes());
+        match spki {
+            Some(der) => parse_spki(der).unwrap_or_default(),
+            None => PublicKeyAttrs::default(),
+        }
+    }
+
+    /// Loads a KMIP key's attributes strictly (failing if required attributes are missing
+    /// or unrecognized rather than fabricating a default object). For asymmetric keys,
+    /// fetches X.509 SPKI public key attributes via KMIP Get and registers both the
+    /// CKO_PRIVATE_KEY and matching CKO_PUBLIC_KEY handles.
+    pub fn resolve_kmip_objects(&mut self, uid: &str) -> Result<Vec<CK_OBJECT_HANDLE>, KmipError> {
+        if let Some(handles) = self.uid_to_handles.get(uid) {
+            return Ok(handles.clone());
         }
         let resp = self.conn.call(
             ttlv::OP_GET_ATTRIBUTES,
             vec![Item::text(ttlv::TAG_UNIQUE_IDENTIFIER, uid)],
         )?;
 
-        let mut label = uid.to_string();
-        let mut obj_type = ttlv::OBJ_SYMMETRIC_KEY;
-        let mut alg_enum = ttlv::ALG_AES;
-        let mut key_bits = 256u32;
-        let mut usage_mask = 0x0Cu32; // Encrypt | Decrypt default
-        let mut kmip_state = 2u32; // Active default
-        let mut is_pqc = false;
+        let mut label: Option<String> = None;
+        let mut obj_type: Option<u32> = None;
+        let mut alg_enum: Option<u32> = None;
+        let mut key_bits: Option<u32> = None;
+        let mut usage_mask: Option<u32> = None;
+        let mut kmip_state: Option<u32> = None;
 
         for attr in resp.find_all(ttlv::TAG_ATTRIBUTE) {
             let name = attr.find(ttlv::TAG_ATTRIBUTE_NAME).and_then(|i| i.as_str()).unwrap_or("");
@@ -133,77 +164,105 @@ impl Session {
             match name {
                 "Name" => {
                     if let Some(nv) = val.find(ttlv::TAG_NAME_VALUE).and_then(|i| i.as_str()) {
-                        label = nv.to_string();
+                        label = Some(nv.to_string());
                     } else if let Some(s) = val.as_str() {
-                        label = s.to_string();
+                        label = Some(s.to_string());
                     }
                 }
-                "Object Type" => {
-                    if let Some(e) = val.as_enum() {
-                        obj_type = e;
-                    }
-                }
-                "Cryptographic Algorithm" => {
-                    if let Some(e) = val.as_enum() {
-                        alg_enum = e;
-                    }
-                }
-                "Cryptographic Length" => {
-                    if let Some(i) = val.as_int() {
-                        key_bits = i.max(0) as u32;
-                    }
-                }
-                "Cryptographic Usage Mask" => {
-                    if let Some(i) = val.as_int() {
-                        usage_mask = i as u32;
-                    }
-                }
-                "State" => {
-                    if let Some(e) = val.as_enum() {
-                        kmip_state = e;
-                    }
-                }
-                "x-PostQuantum" => {
-                    if let Some(b) = val.as_bool() {
-                        is_pqc = b;
-                    }
-                }
+                "Object Type" => obj_type = val.as_enum(),
+                "Cryptographic Algorithm" => alg_enum = val.as_enum(),
+                "Cryptographic Length" => key_bits = val.as_int().and_then(|i| u32::try_from(i).ok()),
+                "Cryptographic Usage Mask" => usage_mask = val.as_int().map(|i| i as u32),
+                "State" => kmip_state = val.as_enum(),
                 _ => {}
             }
         }
 
-        let obj_class = match obj_type {
-            ttlv::OBJ_PUBLIC_KEY => CKO_PUBLIC_KEY,
-            ttlv::OBJ_PRIVATE_KEY => CKO_PRIVATE_KEY,
-            _ => CKO_SECRET_KEY,
-        };
+        let obj_type = obj_type.ok_or_else(|| {
+            KmipError::OperationFailed(format!("key {uid} missing required Object Type attribute"))
+        })?;
+        let alg_enum = alg_enum.ok_or_else(|| {
+            KmipError::OperationFailed(format!("key {uid} missing required Cryptographic Algorithm attribute"))
+        })?;
         let key_type = match alg_enum {
+            ttlv::ALG_AES => CKK_AES,
             ttlv::ALG_RSA => CKK_RSA,
             ttlv::ALG_ECDSA => CKK_EC,
             ttlv::ALG_ED25519 => CKK_EC_EDWARDS,
-            ttlv::ALG_VENDOR_ML_KEM_768
-            | ttlv::ALG_VENDOR_ML_KEM_1024
-            | ttlv::ALG_VENDOR_X25519_ML_KEM_768 => CKK_CK_ML_KEM,
             ttlv::ALG_VENDOR_ML_DSA_65 | ttlv::ALG_VENDOR_ML_DSA_87 => CKK_CK_ML_DSA,
-            _ => CKK_AES,
+            other => {
+                return Err(KmipError::OperationFailed(format!(
+                    "key {uid} has unsupported KMIP Cryptographic Algorithm 0x{other:08x}"
+                )));
+            }
+        };
+        let obj_class = match obj_type {
+            ttlv::OBJ_SYMMETRIC_KEY => CKO_SECRET_KEY,
+            ttlv::OBJ_PUBLIC_KEY => CKO_PUBLIC_KEY,
+            ttlv::OBJ_PRIVATE_KEY => CKO_PRIVATE_KEY,
+            other => {
+                return Err(KmipError::OperationFailed(format!(
+                    "key {uid} has unsupported KMIP Object Type 0x{other:08x}"
+                )));
+            }
         };
 
-        let h = self.next_obj_handle;
-        self.next_obj_handle += 1;
-        let obj = KeyObject {
-            handle: h,
-            kmip_uid: uid.to_string(),
-            label,
-            obj_class,
-            key_type,
-            key_bits,
-            usage_mask,
-            kmip_state,
-            is_pqc,
+        let label = label.unwrap_or_else(|| uid.to_string());
+        let key_bits = key_bits.unwrap_or(0);
+        let usage_mask = usage_mask.unwrap_or(0);
+        let kmip_state = kmip_state.unwrap_or(0);
+
+        let is_asymmetric = matches!(key_type, CKK_RSA | CKK_EC | CKK_EC_EDWARDS);
+        let pub_attrs = if is_asymmetric && kmip_state == 2 {
+            self.fetch_public_key_attrs(uid)
+        } else {
+            PublicKeyAttrs::default()
         };
-        self.uid_to_handle.insert(uid.to_string(), h);
-        self.objects.insert(h, obj);
-        Ok(h)
+
+        let mut handles = Vec::new();
+        let h_primary = self.next_obj_handle;
+        self.next_obj_handle += 1;
+        self.objects.insert(
+            h_primary,
+            KeyObject {
+                kmip_uid: uid.to_string(),
+                label: label.clone(),
+                obj_class,
+                key_type,
+                key_bits,
+                usage_mask,
+                kmip_state,
+                pub_attrs: pub_attrs.clone(),
+            },
+        );
+        handles.push(h_primary);
+
+        // For asymmetric private keys with public material, also expose a matching
+        // CKO_PUBLIC_KEY object (same CKA_ID & CKA_LABEL) so OpenSSL pkcs11-provider
+        // and pkcs11-tool can discover public keys even in public sessions.
+        if obj_class == CKO_PRIVATE_KEY
+            && (pub_attrs.modulus.is_some() || pub_attrs.ec_point.is_some())
+        {
+            let h_pub = self.next_obj_handle;
+            self.next_obj_handle += 1;
+            self.objects.insert(
+                h_pub,
+                KeyObject {
+                    kmip_uid: uid.to_string(),
+                    label,
+                    obj_class: CKO_PUBLIC_KEY,
+                    key_type,
+                    key_bits,
+                    usage_mask,
+                    kmip_state,
+                    pub_attrs,
+                },
+            );
+            handles.push(h_pub);
+        }
+
+        self.uid_to_handles.insert(uid.to_string(), handles.clone());
+        Ok(handles)
     }
 }
 
@@ -212,7 +271,8 @@ pub struct GlobalState {
     pub init_pid: u32,
     pub config: Option<ModuleConfig>,
     pub token_label: String,
-    pub sessions: HashMap<CK_SESSION_HANDLE, Session>,
+    /// Per-session mutexes so concurrent sessions never serialize on network I/O.
+    pub sessions: HashMap<CK_SESSION_HANDLE, Arc<Mutex<Session>>>,
     pub next_session_handle: CK_SESSION_HANDLE,
 }
 
