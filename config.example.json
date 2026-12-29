@@ -1,0 +1,10 @@
+{
+  "host": "127.0.0.1",
+  "port": 5696,
+  "ca_bundle": "/etc/cryptkeeper/ca.pem",
+  "client_cert": "/etc/cryptkeeper/client.pem",
+  "client_key": "/etc/cryptkeeper/client.key",
+  "connect_timeout_seconds": 10,
+  "log_level": "warn",
+  "insecure_skip_verify": false
+}
